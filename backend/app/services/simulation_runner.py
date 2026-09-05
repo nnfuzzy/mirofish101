@@ -12,7 +12,7 @@ import threading
 import subprocess
 import signal
 import atexit
-from typing import Dict, Any, List, Optional, Union
+from typing import Dict, Any, List, Mapping, Optional, Union
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -35,6 +35,34 @@ _cleanup_registered = False
 
 # 平台检测
 IS_WINDOWS = sys.platform == 'win32'
+
+# LiteLLM provider prefix -> (OpenAI-compatible base URL, env vars holding its key).
+# ponytail: static table; extend here when SUPPORTED_MODELS grows a new provider.
+_OPENAI_COMPAT = {
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+    "openai": ("https://api.openai.com/v1", ("OPENAI_API_KEY",)),
+    "anthropic": ("https://api.anthropic.com/v1/", ("ANTHROPIC_API_KEY",)),
+    "deepseek": ("https://api.deepseek.com/v1", ("DEEPSEEK_API_KEY",)),
+    "mistral": ("https://api.mistral.ai/v1", ("MISTRAL_API_KEY",)),
+    "groq": ("https://api.groq.com/openai/v1", ("GROQ_API_KEY",)),
+}
+
+
+def llm_env_for(model_id: str, environ: Mapping[str, str]) -> Dict[str, str]:
+    """Map a LiteLLM "<provider>/<name>" id to the LLM_* env the OASIS runner scripts read.
+
+    The scripts stay upstream-identical: they know only LLM_API_KEY / LLM_BASE_URL /
+    LLM_MODEL_NAME and CAMEL's OPENAI platform (CAMEL's LiteLLM platform has no
+    async run), so point that platform at the provider's OpenAI-compatible endpoint.
+    Unknown provider or missing key -> {}.
+    """
+    provider, _, name = (model_id or "").partition("/")
+    base_url, key_names = _OPENAI_COMPAT.get(provider, (None, ()))
+    api_key = next((environ[k] for k in key_names if environ.get(k)), None)
+    if not (name and base_url and api_key):
+        logger.warning(f"[sim] no OpenAI-compatible route for model '{model_id}' (provider '{provider}')")
+        return {}
+    return {"LLM_MODEL_NAME": name, "LLM_BASE_URL": base_url, "LLM_API_KEY": api_key}
 
 
 class RunnerStatus(str, Enum):
@@ -576,6 +604,7 @@ class SimulationRunner:
             # Per-simulation LLM model override (set via /simulation/start payload).
             # Loaded from simulation_config.json so subprocess scripts pick it up
             # through Config.LITELLM_MODEL. Falls back to the global env when unset.
+            selected_model = None
             try:
                 if os.path.exists(config_path):
                     with open(config_path, 'r', encoding='utf-8') as _f:
@@ -589,6 +618,15 @@ class SimulationRunner:
                         )
             except Exception as _e:
                 logger.warning(f"[{simulation_id}] failed to read selected_model, falling back to env default: {_e}")
+
+            # The runner scripts never read LITELLM_MODEL — translate it into the
+            # LLM_* vars they do read. An explicit LLM_* in the environment is
+            # upstream's legacy path and wins key by key.
+            model_id = selected_model or env.get('LITELLM_MODEL')
+            llm_env = llm_env_for(model_id, env) if model_id else {}
+            env.update({k: v for k, v in llm_env.items() if not env.get(k)})
+            if llm_env:
+                logger.info(f"[sim] runner model: {env['LLM_MODEL_NAME']} via {env['LLM_BASE_URL']}")
 
             # 设置工作目录为模拟目录（数据库等文件会生成在此）
             # 使用 start_new_session=True 创建新的进程组，确保可以通过 os.killpg 终止所有子进程
