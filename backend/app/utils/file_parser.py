@@ -188,7 +188,9 @@ def split_text_into_chunks(
             # 查找最近的句子结束符
             for sep in ['。', '！', '？', '.\n', '!\n', '?\n', '\n\n', '. ', '! ', '? ']:
                 last_sep = text[start:end].rfind(sep)
-                if last_sep != -1 and last_sep > chunk_size * 0.3:
+                # A break inside the overlap would put the next start at or before
+                # this one, and the loop would never end.
+                if last_sep > max(chunk_size * 0.3, overlap):
                     end = start + last_sep + len(sep)
                     break
         
